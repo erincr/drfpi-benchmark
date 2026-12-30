@@ -1,7 +1,5 @@
 # Code for "Individualized predictive uncertainty via distributional random forests"
 
-Run every script **from this folder** (the repository root); the TCGA notebooks are knit from `tcga/`.
-
 ## What makes what
 
 | In the paper | File | Made by |
