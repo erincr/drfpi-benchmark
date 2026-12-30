@@ -1,0 +1,28 @@
+Package: drfpi
+Title: Predictive Uncertainty with Conditional Guarantees
+Version: 0.0.0.9000
+Authors@R: c(
+    person("Erin", "Craig", email = "ercr@umich.edu", role = c("aut", "cre")),
+    person("Jeffrey", "Näf", role = "aut"),
+    person("Snigdha", "Panigrahi", role = "aut")
+  )
+Description: Constructs prediction intervals for any black-box point predictor, targeting pointwise conditional coverage P(Y in C(X) | X = x) >= 1 - alpha, rather than marginal coverage. A distributional random forest ('drf') is fit to the predictor's residuals, and intervals are formed from weighted residual quantiles at each query point, with an optional recalibration step that improves finite-sample conditional coverage. 
+License: GPL (>= 3)
+Config/roxygen2/version: 8.1.2
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Imports: 
+    drf,
+    ggplot2,
+    graphics,
+    matrixStats,
+    rpart,
+    stats,
+    kernlab
+Suggests: 
+    glmnet,
+    knitr,
+    rmarkdown,
+    igraph,
+    ggraph
+VignetteBuilder: knitr

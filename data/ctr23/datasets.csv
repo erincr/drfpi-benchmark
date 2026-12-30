@@ -1,0 +1,21 @@
+id,name,version,n,p_raw,p,n_categorical,n_missing,target,licence,url
+44962,forest_fires,9,517,12,27,2,0,area,CC BY 4.0,https://openml.org/data/v1/download/22111826/forest_fires.arff
+44967,student_performance_por,8,649,30,39,17,0,G3,CC BY 4.0,https://openml.org/data/v1/download/22111831/student_performance_por.arff
+44960,energy_efficiency,9,768,8,8,0,0,heating_load,CC BY 4.0,https://openml.org/data/v1/download/22111824/energy_efficiency.arff
+44994,cars,4,804,17,17,0,0,Price,Public,https://openml.org/data/v1/download/22111858/cars.arff
+44970,QSAR_fish_toxicity,7,908,6,6,0,0,LC50,CC BY 4.0,https://openml.org/data/v1/download/22111834/QSAR_fish_toxicity.arff
+44959,concrete_compressive_strength,7,1030,8,8,0,0,strength,CC BY 4.0,https://openml.org/data/v1/download/22111823/concrete_compressive_strength.arff
+44965,geographical_origin_of_music,7,1059,116,116,0,0,latitude,CC BY 4.0,https://openml.org/data/v1/download/22111829/geographical_origin_of_music.arff
+44966,solar_flare,7,1066,10,21,8,0,c_class_flares,CC BY 4.0,https://openml.org/data/v1/download/22111830/solar_flare.arff
+44987,socmob,4,1156,5,35,4,0,counts_for_sons_current_occupation,Non-commercial scholarly and teaching purposes.,https://openml.org/data/v1/download/22111851/socmob.arff
+41021,Moneyball,2,1232,14,68,6,1624,RS,Public,https://openml.org/data/v1/download/18626236/Moneyball.arff
+44957,airfoil_self_noise,8,1503,5,5,0,0,sound_pressure,CC BY 4.0,https://openml.org/data/v1/download/22111821/airfoil_self_noise.arff
+44972,red_wine,11,1599,11,11,0,0,quality,CC BY 4.0,https://openml.org/data/v1/download/22111836/red_wine.arff
+44958,auction_verification,7,2043,7,14,2,0,verification.time,CC BY 4.0,https://openml.org/data/v1/download/22111822/auction_verification.arff
+45402,space_ga,5,3107,6,6,0,0,ln_votes_pop,Public,https://openml.org/data/v1/download/22116370/space_ga.arff
+44956,abalone,15,4177,8,9,1,0,rings,CC BY 4.0,https://openml.org/data/v1/download/22111820/abalone.arff
+44971,white_wine,7,4898,11,11,0,0,quality,CC BY 4.0,https://openml.org/data/v1/download/22111835/white_wine.arff
+44978,cpu_activity,6,8192,21,21,0,0,usr,Public,https://openml.org/data/v1/download/22111842/cpu_activity.arff
+44980,kin8nm,4,8192,8,8,0,0,y,Public,https://openml.org/data/v1/download/22111844/kin8nm.arff
+44981,pumadyn32nh,2,8192,32,32,0,0,thetadd6,Public,https://openml.org/data/v1/download/22111845/pumadyn32nh.arff
+44973,grid_stability,7,10000,12,12,0,0,stab,CC BY 4.0,https://openml.org/data/v1/download/22111837/grid_stability.arff

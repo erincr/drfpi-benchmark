@@ -1,0 +1,30 @@
+# system, R and Python
+.DS_Store
+.Rproj.user/
+.Rhistory
+.RData
+.Renviron
+Rplots.pdf
+__pycache__/
+.venv/
+tabpfn35-env/
+
+# not part of the paper
+old/
+logs/
+
+# downloaded by the scripts
+external/
+data/tcga_pancan/
+data/ctr23/*
+!data/ctr23/datasets.csv
+
+# too large for GitHub
+results/
+
+# rendered notebooks
+tcga/*.html
+figures/
+.venv
+numbers/
+tables/

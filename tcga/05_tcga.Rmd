@@ -1,0 +1,903 @@
+---
+title: "DRF-PI for heterogeneous data (pancancer tumors)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+params:
+  target: "MLH1"
+  seed: 1
+  level: 0.9
+  num_trees: 2000
+  min_node_size: 5   # DRF min.node.size (passed through drf_pi)
+  sample_fraction: 0.8 # share of the data each tree sees, in every forest (DRF, and grf for CQR and Local), as in the simulations and OpenML
+  reuse_single: false   # true: reload the single-split fits from reps_dir/single_split.rds if they exist (fast re-renders); false: refit
+  reps_dir: "results/tcga_reps_grf"   # where the single-split fits are cached (single_split.rds)
+  tabpfn: true         # TabPFN on the lasso residuals as an interval method (TabPFN-3.5 needs the tabpfn >= 9 environment below)
+  tabpfn_python: ""    # Python with tabpfn 10.3.0; "" = $TABPFN_PYTHON, else ../.venv/bin/python
+  tabpfn_device: "mps" # "mps" (Apple Silicon), "cuda" or "cpu"
+  tabpfn_model: "v3.5" # TabPFN model (tabpfn 10.3: v2, v2.5, v2.6, v3, v3.5, v3.5-fast)
+  tabpfn_estimators: 22  
+  extra_layouts: false # true: also save the layouts not in the paper (full, single, tiles, PNG heatmaps)
+---
+
+```{css, echo=FALSE}
+/* wider page, so the by-type plots are readable */
+.main-container { max-width: 1600px !important; }
+```
+
+**What this notebook makes** (all in `../figures` and `../tables`):
+
+| Section | Output | What it is |
+|---|---|---|
+| Single split | `mlh1_by_type.pdf` | **paper, Figure 7**: coverage (top) and width relative to Mondrian (bottom) by cancer type |
+| Single split | `tables/tcga_codes.tex` | **paper, Table 1**: TCGA codes (appendix) |
+| Single split | `numbers/tcga_single.txt` | the numbers quoted in the TCGA section |
+| DRF weights (single split) | `mlh1_heatmap.pdf` | **paper, Figure 8**: DRF weights, test x calibration tumors |
+| (only with `extra_layouts: true`) | `mlh1_by_type_full.pdf`, `_single.pdf`, `_tiles.pdf`, `mlh1_heatmap.png`, `mlh1_heatmap_coverage.png` | other layouts, not in the paper |
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 4.5, cache = FALSE)
+for (d in c("../figures", "../tables", params$reps_dir))   # figures and tables go to the top of the repository
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+```
+
+Real data are heterogeneous in ways that are not directly observed. Here the response is the expression of `r params$target` across TCGA pan-cancer tumors, and the "cancer type" is latent information (for illustrative purposes). 
+We expect that a model's accuracy will vary with cancer type, but the type is not given to the method. 
+We ask whether DRF-PI achieves good coverage **within each cancer type**. 
+As benchmarks, we compare DRF-PI to Mondrian conformal (which knows cancer type), local conformal, CQR, TabPFN, and RLCP. 
+
+```{r packages}
+# TabPFN first: torch must be loaded before the R packages that use OpenMP (glmnet, grf, drf)
+if (isTRUE(params$tabpfn)) {
+  library(reticulate)
+  py <- if (nzchar(params$tabpfn_python)) params$tabpfn_python else Sys.getenv("TABPFN_PYTHON", "../.venv/bin/python")
+  use_python(path.expand(py), required = TRUE)
+  Sys.setenv(TABPFN_MODEL_VERSION = params$tabpfn_model)   # read by tabpfn at import
+  tabpfn <- import("tabpfn")
+  cat("tabpfn package", tabpfn$`__version__`, "| model", params$tabpfn_model, "\n")
+}
+# With torch's OpenMP library loaded, multithreaded data.table segfaults (as in R/config.R),
+# so data.table stays single-threaded whenever TabPFN is used.
+if (isTRUE(params$tabpfn)) { library(data.table); setDTthreads(1) }
+library(glmnet)
+library(drf)
+library(ggplot2)
+library(patchwork)
+devtools::load_all(Sys.getenv("DRFPI_PATH", "../drfpi"), quiet = TRUE)   # drfpi snapshot in this repo
+theme_set(theme_bw(base_size = 18))
+n_threads <- max(1, parallel::detectCores() - 1)   # threads for the quantile forest
+say <- function(...) cat(format(Sys.time(), "%H:%M:%S "), ..., "\n", sep = "", file = stderr())   # progress, on the console
+
+forest <- list(num.trees = params$num_trees, min.node.size = params$min_node_size, honesty = TRUE,
+               sample.fraction = params$sample_fraction, ci.group.size = 1)
+rlcp_file <- "../external/RLCP_methods.R"   # the authors' RLCP code, at the repository root
+source("../R/methods.R")   # the interval methods and conf_q, cqr_score, conformalize
+
+# The paper has one method, DRF-PI. The fits and saved results still use the old keys: "DRF-PI" is
+# the initial interval (Step 1 only) and "DRF-PI+" is DRF-PI as the paper defines it (Steps 1 and 2).
+# shown() gives the name printed in figures and in the numbers for the text; the keys are never shown.
+shown_as <- c("DRF-PI" = "Initial interval", "DRF-PI+" = "DRF-PI",
+              "DRF-PI-conf" = "Initial, conformalized (half split)")
+shown <- function(x) {
+  x <- as.character(x)
+  hit <- x %in% names(shown_as)
+  x[hit] <- unname(shown_as[x[hit]])
+  x
+}
+
+
+tabpfn_resid <- function(X_ca, r_ca, X_te, mu_te) {
+  # m <- tabpfn$TabPFNRegressor(device = params$tabpfn_device, ignore_pretraining_limits = TRUE,
+  #                             n_estimators = as.integer(params$tabpfn_estimators))
+  args <- list(device = params$tabpfn_device, ignore_pretraining_limits = TRUE)
+  if (!identical(as.character(params$tabpfn_estimators), "default"))
+    args$n_estimators <- as.integer(params$tabpfn_estimators)
+  m <- do.call(tabpfn$TabPFNRegressor, args)
+  m$fit(X_ca, as.numeric(r_ca))
+  print(m$n_estimators)
+  q <- m$predict(X_te, output_type = "quantiles",
+                 quantiles = c(alpha / 2, 1 - alpha / 2))
+  cbind(mu_te + as.numeric(q[[1]]), mu_te + as.numeric(q[[2]]))
+}
+```
+
+## Data and split
+
+```{r data}
+f <- sprintf("../data/tcga_pancan/pancan_%s_pall.rds", params$target)
+if (!file.exists(f))
+  system(sprintf("cd .. && Rscript tcga/prep_tcga_pancan.R %s all", params$target))   # writes ../data/tcga_pancan
+d <- readRDS(f)
+X <- d$X; y <- d$y; cancer <- factor(d$cancer)
+
+set.seed(params$seed)
+n <- nrow(X)
+part <- sample(cut(seq_len(n), c(0, 0.4, 0.8, 1) * n, labels = c("tr", "ca", "te")))
+idx <- split(seq_len(n), part)
+sapply(idx, length)
+y_tr <- y[idx$tr]; y_ca <- y[idx$ca]; y_te <- y[idx$te]
+cancer_ca <- cancer[idx$ca]; cancer_te <- cancer[idx$te]
+```
+
+## Base model
+
+```{r base-models}
+single_file <- file.path(params$reps_dir, "single_split.rds")   # base-model predictions, intervals and DRF weights
+reuse <- isTRUE(params$reuse_single) && file.exists(single_file)
+if (reuse) {
+  say("single split: reloading the fits from ", single_file, " (set reuse_single: false to refit)")
+  single <- readRDS(single_file)
+  yhat <- single$yhat
+} else {
+  lasso <- cv.glmnet(X[idx$tr, ], y_tr)
+  yhat  <- list(lasso = list(tr = as.vector(predict(lasso, X[idx$tr, ], s = "lambda.min")),   
+                             ca = as.vector(predict(lasso, X[idx$ca, ], s = "lambda.min")),
+                             te = as.vector(predict(lasso, X[idx$te, ], s = "lambda.min"))))
+
+}
+r2 <- function(p) 1 - mean((y_te - p)^2) / mean((y_te - mean(y_tr))^2)
+c(test_R2 = r2(yhat$lasso$te))
+#   test_R2 
+# 0.8461222 
+```
+
+
+
+## Interval methods
+
+```{r methods}
+alpha <- 1 - params$level
+# conf_q (split conformal quantile; Inf if too few points), cqr_score and conformalize: R/methods.R
+split_conformal <- function(h) {
+  q <- conf_q(abs(y_ca - h$ca), alpha)
+  cbind(h$te - q, h$te + q)
+}
+mondrian <- function(h) {               # one conformal quantile per cancer type
+  q_type <- tapply(abs(y_ca - h$ca), cancer_ca, conf_q, alpha)
+  q <- q_type[as.character(cancer_te)]
+  cbind(h$te - q, h$te + q)
+}
+drf.pi <- function(h, Z) method_drf_both(Z[idx$ca, ], y_ca, h$ca, Z[idx$te, ], h$te, alpha)$fit
+key <- function(b, m) paste(b, "|", m)
+type_known_methods <- c("Mondrian")   # the method that is given the cancer type
+
+qs <- c(alpha / 2, 1 - alpha / 2)
+if (!reuse) {
+  say("single split: CQR")
+  int_cqr <- method_cqr_grf(X[idx$tr, ], y_tr, X[idx$ca, ], y_ca, X[idx$te, ], alpha)$intervals
+
+  ints <- list(); fits <- list()
+  for (b in names(yhat)) {
+    h <- yhat[[b]]
+    say("single split: DRF-PI / DRF-PI+")
+    set.seed(params$seed); fit <- drf.pi(h, X)
+    fits[[b]] <- fit
+    ints[[key(b, "Split conformal")]] <- split_conformal(h)
+    ints[[key(b, "Mondrian")]]        <- mondrian(h)
+    ints[[key(b, "CQR")]]             <- int_cqr
+    say("single split: Local")
+    ints[[key(b, "Local")]]           <- method_local_grf(X[idx$tr, ], y_tr, h$tr, X[idx$ca, ], y_ca, h$ca,
+                                                          X[idx$te, ], h$te, alpha)$intervals
+    if (isTRUE(params$tabpfn)) say("single split: TabPFN (", ncol(X), " genes, model ", params$tabpfn_model, ", ", params$tabpfn_estimators, " estimators)")
+    if (isTRUE(params$tabpfn))
+      ints[[key(b, "TabPFN")]]        <- tabpfn_resid(X[idx$ca, ], y_ca - h$ca, X[idx$te, ], h$te)
+    say("single split: DRF-PI conformalized on half of D_cal")
+    set.seed(params$seed); h_half <- sample(length(y_ca)) <= length(y_ca) %/% 2
+    ints[[key(b, "DRF-PI-conf")]]     <- method_drf_conf(X[idx$ca, ], y_ca, h$ca, X[idx$te, ], h$te,
+                                                         alpha, h_half)$intervals
+    ints[[key(b, "DRF-PI")]]          <- fit$basic
+    ints[[key(b, "DRF-PI+")]]         <- fit$intervals
+  }
+
+  names(ints) <- sub("Split conformal", "Split", names(ints))
+  saveRDS(list(yhat = yhat, ints = ints, W_te = fits[[1]]$W_te), single_file)
+} else {
+  ints <- single$ints
+  fits <- setNames(list(list(W_te = single$W_te)), names(yhat))   # the later chunks use only the weights
+}
+
+# RLCP (Hore and Barber 2025): Gaussian kernel on all genes, bandwidth with n_eff(h) = sqrt(n_train) on
+# the D_train genes, as in the simulations and OpenML. method_rlcp_iso (R/methods.R) is the same method
+# as the authors' RLCP(), which cannot run with 16,334 covariates. Added to the cached fits if missing.
+rlcp_info <- if (reuse) single$rlcp
+if (is.null(ints[[key("lasso", "RLCP")]])) {
+  say("single split: RLCP (bandwidth on ", ncol(X), " genes)")
+  bw_rl <- rlcp_bandwidth(X[idx$tr, ], X[idx$ca, ])
+  for (b in names(yhat)) {
+    say("single split: RLCP intervals, h = ", signif(bw_rl$h, 3))
+    ints[[key(b, "RLCP")]] <- method_rlcp_neff(X[idx$tr, ], X[idx$ca, ], y_ca, yhat[[b]]$ca, X[idx$te, ], yhat[[b]]$te,
+                                               alpha, seed = params$seed, bw = bw_rl,
+                                               rlcp_fun = method_rlcp_iso)$intervals
+  }
+  rlcp_info <- bw_rl[c("h", "neff", "target", "reached", "d")]
+  saveRDS(list(yhat = yhat, ints = ints, W_te = fits[[1]]$W_te, rlcp = rlcp_info), single_file)
+}
+unlist(rlcp_info)
+```
+
+## Single split
+
+One train/calibration/test split (seed `params$seed`). The paper shows this split: `mlh1_by_type_full.pdf`,
+the DRF-weight heatmap, and the numbers in `numbers/tcga_single.txt`.
+
+```{r results}
+by_type <- do.call(rbind, lapply(names(ints), function(nm) {
+  int <- ints[[nm]]
+  cov <- y_te >= int[, 1] & y_te <= int[, 2]
+  w <- int[, 2] - int[, 1]
+  data.frame(base = sub(" \\|.*", "", nm), method = sub(".*\\| ", "", nm),
+             cancer = levels(cancer),
+             n_test = as.vector(table(cancer_te)),
+             coverage = as.vector(tapply(cov, cancer_te, mean)),
+             width = as.vector(tapply(w, cancer_te, fmean)),           # mean over finite widths (RLCP)
+             infinite = as.vector(tapply(!is.finite(w), cancer_te, mean)))
+}))
+big <- by_type$n_test >= 20
+
+summ <- do.call(rbind, lapply(names(ints), function(nm) {
+  int <- ints[[nm]]
+  cov <- y_te >= int[, 1] & y_te <= int[, 2]; w <- int[, 2] - int[, 1]
+  bt <- by_type[by_type$base == sub(" \\|.*", "", nm) & by_type$method == sub(".*\\| ", "", nm) & big, ]
+  data.frame(base = sub(" \\|.*", "", nm), method = sub(".*\\| ", "", nm),
+             type_known = sub(".*\\| ", "", nm) %in% type_known_methods,
+             coverage = mean(cov), mean_width = mean(w[is.finite(w)]),
+             infinite = mean(!is.finite(w)),
+             sd_type_coverage = sd(bt$coverage), worst_type = min(bt$coverage),
+             worst_type_name = bt$cancer[which.min(bt$coverage)])
+}))
+summ <- summ[order(summ$base, match(summ$method,
+        c("Split", "Local", "CQR", "TabPFN", "RLCP", "DRF-PI", "DRF-PI-conf", "DRF-PI+", "Mondrian"))), ]
+
+rownames(summ) <- NULL
+num <- sapply(summ, is.numeric); summ[num] <- round(summ[num], 3)
+summ
+```
+
+```{r intervals-by-tumor, fig.width = 10, fig.height = 8}
+library(data.table)
+n_show <- 1000
+set.seed(params$seed)
+show <- sort(sample(length(y_te), n_show))
+mu_te <- yhat$lasso$te
+meths <- c("TabPFN", "DRF-PI", "DRF-PI+")
+forplot <- rbindlist(lapply(meths, function(m) {
+  I <- ints[[key("lasso", m)]][show, ]
+  data.table(method = m, true.y = y_te[show], pred.y = mu_te[show], lo = I[, 1], hi = I[, 2],
+             cancer.type = cancer_te[show])
+}))
+forplot[, x.pred := frank(pred.y, ties.method = "first"), by = method]
+forplot[, covers := true.y >= lo & true.y <= hi]
+forplot[, `:=`(resid = true.y - pred.y, lo.r = lo - pred.y, hi.r = hi - pred.y)]
+forplot[, method := factor(method, levels = meths)]
+
+ggplot(forplot, aes(x = x.pred, color = cancer.type)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_errorbar(aes(ymin = lo.r, ymax = hi.r, alpha = covers), width = 0) +
+  geom_point(aes(y = resid), alpha = 0.3, size = 0.6) +
+  scale_alpha_manual(values = c(`TRUE` = 0.25, `FALSE` = 1),
+                     labels = c(`TRUE` = "covers y", `FALSE` = "misses y"), name = NULL) +
+  facet_grid(method ~ ., labeller = as_labeller(shown)) +
+  labs(x = "test tumors, sorted by the lasso prediction",
+       y = paste(params$target, "minus the lasso prediction"), color = "cancer type") +
+  theme_bw()
+```
+
+```{r by-type-setup}
+pd <- by_type[big, ]
+
+# colours of the methods: ../R/palette.R, shared by every figure in the paper
+source("../R/palette.R")
+cols <- method_cols[c("Mondrian", "CQR", "Local", "TabPFN", "RLCP", "DRF-PI", "DRF-PI+")]
+
+# per-tumor widths, for the box plots
+pw <- do.call(rbind, lapply(names(ints), function(nm) data.frame(
+  base = sub(" \\|.*", "", nm), method = sub(".*\\| ", "", nm),
+  cancer = as.character(cancer_te), width = ints[[nm]][, 2] - ints[[nm]][, 1])))
+pw <- pw[pw$cancer %in% pd$cancer & is.finite(pw$width), ]
+```
+
+```{r by-type-lasso, fig.width = 16, fig.height = 12, out.width = "100%"}
+short <- c(
+  "uterine corpus endometrioid carcinoma" = "UCEC", "stomach adenocarcinoma"              = "STAD",
+  "bladder urothelial carcinoma"          = "BLCA", "skin cutaneous melanoma"             = "SKCM",
+  "pheochromocytoma & paraganglioma"      = "PCPG", "cervical & endocervical cancer"      = "CESC",
+  "glioblastoma multiforme"               = "GBM",  "adrenocortical cancer"               = "ACC",
+  "colon adenocarcinoma"                  = "COAD", "thymoma"                             = "THYM",
+  "rectum adenocarcinoma"                 = "READ", "lung squamous cell carcinoma"        = "LUSC",
+  "breast invasive carcinoma"             = "BRCA", "liver hepatocellular carcinoma"      = "LIHC",
+  "sarcoma"                               = "SARC", "kidney clear cell carcinoma"         = "KIRC",
+  "lung adenocarcinoma"                   = "LUAD", "prostate adenocarcinoma"             = "PRAD",
+  "thyroid carcinoma"                     = "THCA", "brain lower grade glioma"            = "LGG",
+  "pancreatic adenocarcinoma"             = "PAAD", "head & neck squamous cell carcinoma" = "HNSC",
+  "esophageal carcinoma"                  = "ESCA", "kidney papillary cell carcinoma"     = "KIRP",
+  "ovarian serous cystadenocarcinoma"     = "OV",   "testicular germ cell tumor"          = "TGCT",
+  "cholangiocarcinoma"                    = "CHOL", "diffuse large B-cell lymphoma"       = "DLBC",
+  "kidney chromophobe"                    = "KICH", "mesothelioma"                        = "MESO",
+  "uterine carcinosarcoma"                = "UCS",  "uveal melanoma"                      = "UVM")
+stopifnot(all(levels(cancer) %in% names(short)))
+
+# rel: width relative to Mondrian's in the same type (TRUE) or raw width (FALSE).
+# width: "facets", one width panel per method (the paper figure), or "single", all methods in one
+# width panel, dodged within each type, with a legend (the older version of the figure).
+by_type_facets <- function(base_model, methods = names(cols), n_types = Inf,
+                           order_by = "DRF-PI+", tol = 0.02, rel = TRUE, width = c("facets", "single")) {
+  width <- match.arg(width); single <- width == "single"
+  ord  <- pd[pd$base == base_model & pd$method == order_by, ]
+  ord  <- ord[order(-ord$coverage), ]
+  keep <- tail(as.character(ord$cancer), min(n_types, nrow(ord)))
+
+  col_key  <- c(setNames(cols,                      paste(names(cols), "TRUE")),
+                setNames(scales::alpha(cols, 0.35), paste(names(cols), "FALSE")))
+
+  dc <- pd[pd$base == base_model & pd$method %in% methods & pd$cancer %in% keep, ]
+  dc$method   <- factor(dc$method, levels = methods)
+  dc$cancer   <- factor(as.character(dc$cancer), levels = keep)
+  dc$adequate <- dc$coverage >= params$level - tol
+  dc$key      <- paste(dc$method, dc$adequate)
+
+  n_by  <- tapply(dc$n_test, as.character(dc$cancer), function(v) v[1])
+  lab   <- function(x) paste0(short[x], " (", n_by[x], ")")
+  band  <- data.frame(y = seq(2, length(keep), by = 2))
+  bands <- geom_rect(data = band, aes(ymin = y - 0.5, ymax = y + 0.5), xmin = -Inf, xmax = Inf,
+                     fill = "grey95", inherit.aes = FALSE)
+
+  p_cov <- ggplot(dc, aes(coverage, cancer, colour = key)) + bands +
+    geom_vline(xintercept = params$level, linetype = "dashed", colour = "grey30") +
+    geom_segment(aes(x = params$level, xend = coverage, yend = cancer), linewidth = 0.5) +
+    geom_point(size = 1.8) +
+    scale_colour_manual(values = col_key, guide = "none") +
+    scale_y_discrete(limits = keep, labels = lab) +
+    scale_x_continuous(breaks = c(0.6, 0.8, 1.0), expand = expansion(mult = c(0.02, 0.10))) +
+    facet_grid(. ~ method, labeller = as_labeller(shown)) +
+    labs(x = "Coverage", y = NULL) +
+    theme(panel.grid = element_blank(), strip.background = element_blank(),
+          strip.text = element_text(face = "bold", hjust = 0.5, size = rel(0.8)),
+          strip.clip = "off",                       # long method names may run past their panel
+          panel.spacing = unit(1, "lines"))
+
+  dw <- pw[pw$base == base_model & pw$method %in% methods & pw$cancer %in% keep, ]
+  if (rel) {   # divide by Mondrian's width in the same type (one value per type: its conformal quantile is per type)
+    is_m   <- pw$base == base_model & pw$method == "Mondrian"
+    w_mond <- tapply(pw$width[is_m], pw$cancer[is_m], median)
+    dw$width <- dw$width / unname(w_mond[as.character(dw$cancer)])
+    dw <- dw[dw$method != "Mondrian" & is.finite(dw$width), ]   # Mondrian is the reference: no width of its own
+  }
+  dw <- merge(dw, dc[, c("cancer", "method", "adequate")], by = c("cancer", "method"))
+  dw$method <- factor(dw$method, levels = methods)
+  dw$cancer <- factor(as.character(dw$cancer), levels = keep)
+  dw$key    <- paste(dw$method, dw$adequate)
+
+  q   <- function(v) c(med = median(v), lo = unname(quantile(v, 0.1)), hi = unname(quantile(v, 0.9)))
+  ds  <- aggregate(width ~ cancer + method + key, dw, q)
+  ds  <- cbind(ds[c("cancer", "method", "key")], as.data.frame(ds$width))
+  ds$panel <- if (rel) "Width relative to Mondrian" else "Width"
+
+  # "single": all methods in one width panel, dodged within each type, with a legend (the older figure)
+  dodge <- if (single) position_dodge(width = 0.8, orientation = "y") else "identity"
+  w_methods <- intersect(methods, as.character(ds$method))
+  p_w <- ggplot(ds, aes(y = cancer, colour = key, group = method)) + bands +
+    (if (rel) geom_vline(xintercept = 1, linetype = "dashed", colour = "grey30")) +
+    geom_linerange(aes(xmin = lo, xmax = hi), position = dodge, linewidth = 0.4, show.legend = FALSE) +
+    geom_point(aes(x = med), position = dodge, size = if (single) 1.2 else 1.8) +
+    (if (single) scale_colour_manual(values = col_key, breaks = paste(w_methods, "TRUE"),
+                                     labels = shown(w_methods), name = NULL)
+     else scale_colour_manual(values = col_key, guide = "none")) +
+    scale_y_discrete(limits = keep) +
+    scale_x_continuous(transform = "log2",
+                       breaks = if (rel) c(0.5, 1, 2, 4) else c(0.25, 0.5, 1, 2, 4, 8),
+                       labels = if (rel) c("½", "1", "2", "4") else waiver()) +
+    (if (single) facet_grid(. ~ panel) else facet_grid(. ~ method, labeller = as_labeller(shown))) +
+    labs(x = if (rel) "Width relative to Mondrian (log scale)" else "Interval width (log scale)", y = NULL) +
+    theme(panel.grid = element_blank(), axis.text.y = element_blank(), axis.ticks.y = element_blank(),
+          strip.background = element_blank(),
+          strip.text = element_text(face = "bold", hjust = if (single) 0 else 0.5, size = rel(0.8)),
+          strip.clip = "off", panel.spacing = unit(1, "lines"))
+
+  widths <- if (single) c(1.8, 1.2) else c(length(methods), length(methods) - rel)   # equal width per method panel
+  (p_cov + p_w + plot_layout(widths = widths, guides = "collect") +
+     plot_annotation(
+       title    = sprintf("Coverage and width of %.0f%% prediction intervals for %s expression",
+                          100 * params$level, params$target),
+       subtitle = sprintf("TCGA pan-cancer data; %s test tumors and %s genes; lasso base model",
+                          format(length(y_te), big.mark = ","), format(ncol(X), big.mark = ",")),
+       caption  = paste0("Cancer types are ordered by ", shown(order_by),
+                         " coverage (lowest at top). ",
+                         if (rel) "Dashed lines: target coverage; width equal to Mondrian.\n"
+                         else "Dashed line: target coverage.\n",
+                         "Faded: coverage more than ", tol, " below target."),
+       theme = theme(plot.title = element_text(face = "bold", size = 20),
+                     plot.subtitle = element_text(size = 14, colour = "grey30"),
+                     plot.caption = element_text(size = 12, hjust = 0, colour = "grey30")))) &
+    theme(legend.position = "bottom", legend.text = element_text(size = 13))
+}
+
+p_full <- by_type_facets("lasso", methods = c("Mondrian", "Local", "CQR", "TabPFN", "DRF-PI+"), n_types = Inf)
+if (isTRUE(params$extra_layouts)) ggsave("../figures/mlh1_by_type_full.pdf", p_full, width = 14, height = 10)
+p_full
+```
+
+The older version of this figure: all methods share one width panel.
+
+```{r by-type-lasso-single, fig.width = 11, fig.height = 10}
+p_single <- by_type_facets("lasso", methods = c("Mondrian", "Local", "CQR", "TabPFN", "DRF-PI+"), width = "single")
+if (isTRUE(params$extra_layouts)) ggsave("../figures/mlh1_by_type_single.pdf", p_single, width = 11, height = 10)
+p_single
+```
+
+The same figure turned on its side: coverage on top (one row per method), width below.
+
+```{r by-type-rotated, fig.width = 14, fig.height = 11, out.width = "100%"}
+# The one-width-panel figure turned on its side: cancer types along x (lowest DRF-PI coverage at left);
+# on top one coverage row per method, below one width panel with the methods dodged within each type.
+by_type_rotated <- function(base_model, methods = names(cols), n_types = Inf,
+                            order_by = "DRF-PI+", tol = 0.02) {
+  ord  <- pd[pd$base == base_model & pd$method == order_by, ]
+  keep <- rev(tail(as.character(ord$cancer[order(-ord$coverage)]), min(n_types, nrow(ord))))
+
+  col_key <- c(setNames(cols,                      paste(names(cols), "TRUE")),
+               setNames(scales::alpha(cols, 0.35), paste(names(cols), "FALSE")))
+
+  dc <- pd[pd$base == base_model & pd$method %in% methods & pd$cancer %in% keep, ]
+  dc$method   <- factor(dc$method, levels = methods)
+  dc$cancer   <- factor(as.character(dc$cancer), levels = keep)
+  dc$adequate <- dc$coverage >= params$level - tol
+  dc$key      <- paste(dc$method, dc$adequate)
+
+  n_by  <- tapply(dc$n_test, as.character(dc$cancer), function(v) v[1])
+  lab   <- function(x) paste0(short[x], " (", n_by[x], ")")
+  bands <- geom_rect(data = data.frame(x = seq(2, length(keep), by = 2)),
+                     aes(xmin = x - 0.5, xmax = x + 0.5), ymin = -Inf, ymax = Inf,
+                     fill = "grey95", inherit.aes = FALSE)
+  strip_theme <- theme(panel.grid = element_blank(), strip.background = element_blank(),
+                       strip.text.y = element_text(face = "bold", angle = 0, hjust = 0, size = rel(1.1)),
+                       panel.spacing = unit(0.5, "lines"), axis.title.y = element_text(size = rel(1.1)),
+                       axis.text.y = element_text(size = rel(1.1)))
+
+  cov_rows <- function(ms, ylab = NULL) ggplot(dc[dc$method %in% ms, ], aes(cancer, coverage, colour = key)) + bands +
+    geom_hline(yintercept = params$level, linetype = "dashed", colour = "grey30") +
+    geom_segment(aes(xend = cancer, y = params$level, yend = coverage), linewidth = 0.5) +
+    geom_point(size = 2.4) +
+    scale_colour_manual(values = col_key, guide = "none") +
+    scale_x_discrete(limits = keep, labels = NULL) +
+    scale_y_continuous(breaks = c(0.8, 1.0), limits = range(c(dc$coverage, params$level)),   # same in both blocks
+                       expand = expansion(mult = c(0.10, 0.10))) +
+    facet_grid(method ~ ., labeller = as_labeller(shown)) +
+    labs(x = NULL, y = ylab) + strip_theme + theme(axis.ticks.x = element_blank())
+
+  # right under the RLCP coverage row: % of RLCP intervals that are infinite in each type (as in the other figures)
+  has_inf <- "RLCP" %in% methods
+  p_inf <- if (has_inf) {                                     # the % as text, where it is not zero
+    di <- transform(dc[dc$method == "RLCP" & dc$infinite > 0, ], lab = "% infinite")
+    ggplot(di, aes(cancer, 0, label = sprintf("%.0f%%", 100 * infinite))) + bands +
+      geom_text(colour = cols[["RLCP"]], size = 4.2, fontface = "bold") +
+      scale_x_discrete(limits = keep, labels = NULL) +
+      scale_y_continuous(limits = c(-1, 1), breaks = NULL) +
+      facet_grid(lab ~ .) +                                   # labelled at the right, like the method rows
+      labs(x = NULL, y = NULL) + strip_theme +
+      theme(axis.ticks.x = element_blank(), panel.border = element_blank(), plot.margin = margin(0, 5.5, 5.5, 5.5),
+            strip.text.y = element_text(face = "plain", colour = "grey30", angle = 0, hjust = 0, size = rel(0.95)))
+  }
+
+  is_m   <- pw$base == base_model & pw$method == "Mondrian"
+  w_mond <- tapply(pw$width[is_m], pw$cancer[is_m], median)
+  dw <- pw[pw$base == base_model & pw$method %in% setdiff(methods, "Mondrian") & pw$cancer %in% keep, ]
+  dw$width <- dw$width / unname(w_mond[as.character(dw$cancer)])
+  dw <- dw[is.finite(dw$width), ]
+  dw <- merge(dw, dc[, c("cancer", "method", "adequate")], by = c("cancer", "method"))
+  dw$method <- factor(dw$method, levels = methods)
+  dw$cancer <- factor(as.character(dw$cancer), levels = keep)
+  dw$key    <- paste(dw$method, dw$adequate)
+
+  q  <- function(v) c(med = median(v), lo = unname(quantile(v, 0.1)), hi = unname(quantile(v, 0.9)))
+  ds <- aggregate(width ~ cancer + method + key, dw, q)
+  ds <- cbind(ds[c("cancer", "method", "key")], as.data.frame(ds$width))
+  w_methods <- intersect(methods, as.character(ds$method))
+
+  dodge <- position_dodge(width = 0.8)
+  p_w <- ggplot(ds, aes(cancer, colour = key, group = method)) + bands +
+    geom_hline(yintercept = 1, linetype = "dashed", colour = "grey30") +
+    geom_linerange(aes(ymin = lo, ymax = hi), position = dodge, linewidth = 0.5, show.legend = FALSE) +
+    geom_point(aes(y = med), position = dodge, size = 1.9) +
+    scale_colour_manual(values = col_key, breaks = paste(w_methods, "TRUE"),
+                        labels = shown(w_methods), name = NULL) +
+    scale_x_discrete(limits = keep, labels = lab) +
+    scale_y_continuous(transform = "log2", breaks = c(0.5, 1, 2, 4), labels = c("½", "1", "2", "4")) +
+    labs(x = NULL, y = "Width relative to\nMondrian (log scale)") + strip_theme +
+    theme(axis.text.x = element_text(size = rel(0.95), angle = 90, hjust = 1, vjust = 0.5))
+
+  # coverage rows, split after RLCP when the strip goes under it
+  k <- if (has_inf) match("RLCP", methods) else length(methods)
+  above <- methods[seq_len(k)]; below <- methods[-seq_len(k)]
+  p_cov <- list(cov_rows(above, "Coverage") + theme(plot.margin = margin(5.5, 5.5, 0, 5.5)),   # no gap above the %
+                p_inf, if (length(below)) cov_rows(below))
+  h_cov <- c(length(above), if (has_inf) 0.3, length(below))
+  (wrap_plots(c(Filter(Negate(is.null), p_cov), list(p_w)), ncol = 1) +
+     plot_layout(heights = c(h_cov[h_cov > 0], 2), guides = "collect") +
+     plot_annotation(
+       title    = sprintf("Coverage and width of %.0f%% prediction intervals for %s expression",
+                          100 * params$level, params$target),
+       subtitle = sprintf("TCGA pan-cancer data; %s test tumors and %s genes; lasso base model",
+                          format(length(y_te), big.mark = ","), format(ncol(X), big.mark = ",")),
+       caption  = paste0("Cancer types (test tumors) are ordered by ", shown(order_by),
+                         " coverage (lowest at left). Dashed lines: target coverage; width equal to Mondrian.\n",
+                         "Faded: coverage more than ", tol, " below target. Width: median and 10th-90th percentile ",
+                         "over the type's test tumors, relative to Mondrian's median",
+                         if ("RLCP" %in% methods) ".\nRLCP widths are over its finite intervals." else "."),
+       theme = theme(plot.title = element_text(face = "bold", size = 24),
+                     plot.subtitle = element_text(size = 18, colour = "grey30"),
+                     plot.caption = element_text(size = 15, hjust = 0, colour = "grey30")))) &
+    theme(legend.position = "bottom", legend.text = element_text(size = 18))
+}
+
+p_rot <- by_type_rotated("lasso", methods = c("Mondrian", "Local", "CQR", "TabPFN", "RLCP", "DRF-PI+"))
+ggsave("../figures/mlh1_by_type.pdf", p_rot, width = 14, height = 11.4)   # paper, Figure 7
+p_rot
+```
+
+The same numbers as a table of tiles: coverage (red by how far below the target) and width relative to
+Mondrian (blue narrower, orange wider), each cell printed.
+
+```{r by-type-tiles, fig.width = 11, fig.height = 11}
+# ---- by_type_tiles: the same numbers as a table of tiles (types x methods) ----
+# Left: coverage in each type, red by how far it falls below the target (white at or above it).
+# Right: median interval width relative to Mondrian's in the same type, blue narrower / orange wider,
+# white at 1 (log scale); faded where the method undercovers the type (more than `tol` below target),
+# since a narrow interval that misses is not a gain.
+by_type_tiles <- function(base_model, methods = names(cols), n_types = Inf,
+                          order_by = "DRF-PI+", tol = 0.02) {
+  ord  <- pd[pd$base == base_model & pd$method == order_by, ]
+  keep <- tail(as.character(ord$cancer[order(-ord$coverage)]), min(n_types, nrow(ord)))
+
+  dc <- pd[pd$base == base_model & pd$method %in% methods & pd$cancer %in% keep, ]
+  dc$method   <- factor(dc$method, levels = methods)
+  dc$cancer   <- factor(as.character(dc$cancer), levels = keep)
+  dc$adequate <- dc$coverage >= params$level - tol
+  n_by <- tapply(dc$n_test, as.character(dc$cancer), function(v) v[1])
+  lab  <- function(x) paste0(short[x], " (", n_by[x], ")")
+
+  is_m   <- pw$base == base_model & pw$method == "Mondrian"
+  w_mond <- tapply(pw$width[is_m], pw$cancer[is_m], median)
+  dw <- pw[pw$base == base_model & pw$method %in% setdiff(methods, "Mondrian") & pw$cancer %in% keep, ]
+  dw$rel <- dw$width / unname(w_mond[as.character(dw$cancer)])
+  dw <- aggregate(rel ~ cancer + method, dw[is.finite(dw$rel), ], median)
+  dw <- merge(dw, dc[, c("cancer", "method", "adequate")], by = c("cancer", "method"))
+  dw$method <- factor(dw$method, levels = methods)
+  dw$cancer <- factor(as.character(dw$cancer), levels = keep)
+
+  tiles <- list(geom_tile(colour = "white", linewidth = 0.6),
+                scale_y_discrete(limits = keep, labels = lab),
+                scale_x_discrete(position = "top", labels = shown, expand = c(0, 0)),
+                labs(x = NULL, y = NULL),
+                theme(panel.grid = element_blank(), panel.border = element_blank(), axis.ticks = element_blank(),
+                      axis.text.x.top = element_text(face = "bold", size = rel(0.75)),
+                      plot.title = element_text(size = rel(0.85), hjust = 0.5),
+                      legend.position = "bottom", legend.title = element_text(size = rel(0.65), vjust = 0.8),
+                      legend.text = element_text(size = rel(0.6)), legend.key.width = unit(1.6, "lines")))
+
+  short_fall <- pmax(params$level - dc$coverage, 0)
+  p_cov <- ggplot(dc, aes(method, cancer, fill = short_fall)) + tiles +
+    geom_text(aes(label = sprintf("%.2f", coverage), fontface = ifelse(adequate, "plain", "bold")),
+              size = 3.6, colour = ifelse(short_fall > 0.12, "white", "grey15")) +
+    scale_fill_gradient(low = "white", high = "#b2182b", limits = c(0, 0.2), oob = scales::squish,
+                        breaks = c(0, 0.1, 0.2), labels = c("0", "0.1", "≥ 0.2"),
+                        name = "Below target by") +
+    ggtitle("Coverage")
+
+  p_w <- ggplot(dw, aes(method, cancer, fill = log2(rel), alpha = adequate)) + tiles +
+    geom_text(aes(label = sprintf("%.2f", rel)), size = 3.6, colour = "grey15",
+              alpha = ifelse(dw$adequate, 1, 0.45)) +
+    scale_fill_gradient2(low = "#2166ac", mid = "white", high = "#e08214", midpoint = 0,
+                         limits = c(-1.5, 1.5), oob = scales::squish, breaks = c(-1, 0, 1),
+                         labels = c("½", "1", "2"), name = "Width / Mondrian") +
+    scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.3), guide = "none") +
+    theme(axis.text.y = element_blank()) +
+    ggtitle("Width relative to Mondrian")
+
+  (p_cov + p_w + plot_layout(widths = c(length(methods), length(methods) - 1)) +
+     plot_annotation(
+       title    = sprintf("Coverage and width of %.0f%% prediction intervals for %s expression",
+                          100 * params$level, params$target),
+       subtitle = sprintf("TCGA pan-cancer data; %s test tumors and %s genes; lasso base model",
+                          format(length(y_te), big.mark = ","), format(ncol(X), big.mark = ",")),
+       caption  = paste0("Cancer types (test tumors) are ordered by ", shown(order_by),
+                         " coverage (lowest at top). Bold coverage and faded width: coverage more than ",
+                         tol, " below target.\nWidth: median over the type's test tumors, divided by Mondrian's.",
+                         " Mondrian (given the cancer type) is the reference."),
+       theme = theme(plot.title = element_text(face = "bold", size = 18),
+                     plot.subtitle = element_text(size = 13, colour = "grey30"),
+                     plot.caption = element_text(size = 11, hjust = 0, colour = "grey30"))))
+}
+
+p_tiles <- by_type_tiles("lasso", methods = c("Mondrian", "Local", "CQR", "TabPFN", "DRF-PI+"))
+if (isTRUE(params$extra_layouts)) ggsave("../figures/mlh1_by_type_tiles.pdf", p_tiles, width = 11, height = 11)
+p_tiles
+```
+```{r tcga-codes-table}
+# writes ../tables/tcga_codes.tex (appendix table of TCGA codes)
+nt  <- table(cancer_te)
+tab <- data.frame(Code = unname(short[names(nt)]), `Cancer type` = names(nt),
+                  `Test tumors` = as.vector(nt), check.names = FALSE)
+tab <- tab[order(tab$Code), ]
+tab$`Cancer type` <- paste0(toupper(substring(tab$`Cancer type`, 1, 1)), substring(tab$`Cancer type`, 2))
+dir.create("../tables", showWarnings = FALSE)
+writeLines(knitr::kable(tab, format = "latex", booktabs = TRUE, row.names = FALSE),
+           "../tables/tcga_codes.tex")
+```
+
+```{r single-numbers}
+# Numbers for the paper text, from this single split (the split of mlh1_by_type_full.pdf and of the
+# heatmap). "Undercovers" here is the rule that fades a point in that figure: coverage within the
+# type more than `tol` below the target. Keep `tol` equal to the default of by_type_facets().
+tol <- 0.02
+single_methods <- c("Mondrian", "Local", "CQR", "TabPFN", "RLCP", "DRF-PI+")
+single_methods <- intersect(single_methods, sub(".*\\| ", "", names(ints)))   # TabPFN only if it was run
+single_txt <- capture.output({
+  s <- by_type[by_type$base == "lasso" & by_type$n_test >= 20 & by_type$method %in% single_methods, ]
+  cat(sprintf("Single split (seed %d): %s training, %s calibration and %s test tumors; lasso test R^2 = %.2f\n",
+              params$seed, format(length(y_tr), big.mark = ","), format(length(y_ca), big.mark = ","),
+              format(length(y_te), big.mark = ","), r2(yhat$lasso$te)))
+  cat(sprintf("Cancer types with at least 20 test tumors: %d of %d\n", length(unique(s$cancer)), nlevels(cancer)))
+  cat(sprintf("Undercovers: coverage within the type more than %.2f below %.2f (the faded points); (coverage) in parentheses\n",
+              tol, params$level))
+  for (m in single_methods) {
+    I <- ints[[key("lasso", m)]]
+    u <- s[s$method == m & s$coverage < params$level - tol, ]
+    u <- u[order(u$coverage), ]
+    cat(sprintf("%-9s marginal coverage %.3f; infinite intervals %.1f%%; undercovers in %2d types: %s\n", shown(m),
+                mean(y_te >= I[, 1] & y_te <= I[, 2]), 100 * mean(!is.finite(I[, 2] - I[, 1])), nrow(u),
+                paste(sprintf("%s (%.2f)", short[as.character(u$cancer)], u$coverage), collapse = ", ")))
+  }
+  # mean width within each type relative to Mondrian's in the same type, then the median over types
+  wm <- s[s$method == "Mondrian", c("cancer", "width")]
+  s$rel <- s$width / wm$width[match(s$cancer, wm$cancer)]
+  cat("\nWidth relative to Mondrian (median over types):\n")
+  print(setNames(round(tapply(s$rel, s$method, median)[single_methods], 2), shown(single_methods)))
+})
+dir.create("../numbers", showWarnings = FALSE)
+writeLines(c(paste("Numbers for the TCGA section, single split (lasso base model). Written by tcga/05_tcga.Rmd on",
+                   format(Sys.time(), "%Y-%m-%d %H:%M")), single_txt), "../numbers/tcga_single.txt")
+cat(single_txt, sep = "\n")
+```
+
+## DRF weights (single split)
+
+### By tumor
+
+A random 1000 test tumors (rows) by all calibration tumors (columns), each sorted by cancer
+type; grey lines mark the type boundaries.
+
+```{r tumor-heat, fig.width = 9, fig.height = 8}
+type_order <- names(sort(table(cancer_ca), decreasing = TRUE))   # largest types first
+
+set.seed(params$seed)
+sub <- 1:length(cancer_te) #sort(sample(length(cancer_te), 1000))
+o_te <- sub[order(match(as.character(cancer_te[sub]), type_order))]
+o_ca <- order(match(as.character(cancer_ca), type_order))
+
+W <- fits[["lasso"]]$W_te[o_te, o_ca]
+df <- data.frame(test = rep(seq_along(o_te), length(o_ca)), cal = rep(seq_along(o_ca), each = length(o_te)),
+                 w = as.vector(W))
+n_ca <- as.vector(table(factor(cancer_ca[o_ca], levels = type_order)))
+b_ca <- cumsum(n_ca)
+b_te <- cumsum(as.vector(table(factor(cancer_te[o_te], levels = type_order))))
+mid_ca <- setNames(b_ca - n_ca / 2, type_order)
+big_ca <- n_ca >= 100   # label the larger types
+ggplot(df, aes(cal, test, fill = w)) +
+  geom_raster() +
+  geom_vline(xintercept = b_ca + 0.5, color = "grey70", linewidth = 0.15) +
+  geom_hline(yintercept = b_te + 0.5, color = "grey70", linewidth = 0.15) +
+  scale_fill_viridis_c(option = "magma", direction = -1, transform = "sqrt", name = "Weight") +
+  scale_x_continuous(expand = c(0, 0), breaks = mid_ca[big_ca], labels = names(mid_ca)[big_ca]) +
+  scale_y_reverse(expand = c(0, 0)) +
+  labs(x = "Calibration tumors (sorted by cancer type)", y = "Test tumors (sorted by cancer type)",
+       title = "lasso", subtitle = "(weights: square-root scale)") +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 7), axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(), panel.grid = element_blank())
+```
+
+```{r tumor-heat-paper, fig.width = 8, fig.height = 5}
+# order the cancer types by hierarchical clustering of the DRF weights: types that send each
+# other more weight than their sizes predict sit next to each other
+types_all <- names(sort(table(cancer_ca), decreasing = TRUE))
+W_full    <- fits[["lasso"]]$W_te
+to_type   <- sapply(types_all, function(k) rowSums(W_full[, as.character(cancer_ca) == k, drop = FALSE]))
+S_type    <- rowsum(to_type, as.character(cancer_te))[types_all, ] / as.vector(table(as.character(cancer_te))[types_all])
+E_type    <- sweep(S_type, 2, as.vector(table(as.character(cancer_ca))[types_all]) / length(cancer_ca), "/")
+sim_type  <- (log(E_type) + t(log(E_type))) / 2                   # symmetric log-enrichment
+type_order <- types_all[hclust(as.dist(max(sim_type) - sim_type), method = "average")$order]
+
+set.seed(params$seed)
+sub  <- 1:length(cancer_te)#sort(sample(length(cancer_te), 2000))
+o_te <- sub[order(match(as.character(cancer_te[sub]), type_order))]
+o_ca <- order(match(as.character(cancer_ca), type_order))
+# within each type, tumors with the most weight first: smooth blocks instead of speckle
+W0   <- fits[["lasso"]]$W_te[o_te, o_ca]
+o_te <- o_te[order(match(as.character(cancer_te[o_te]), type_order), -rowSums(W0))]
+o_ca <- o_ca[order(match(as.character(cancer_ca[o_ca]), type_order), -colSums(W0))]
+
+W  <- fits[["lasso"]]$W_te[o_te, o_ca]
+df <- data.frame(test = rep(seq_along(o_te), length(o_ca)),
+                 cal  = rep(seq_along(o_ca), each = length(o_te)), w = as.vector(W))
+
+n_ca <- as.vector(table(factor(cancer_ca[o_ca], levels = type_order)))
+n_te <- as.vector(table(factor(cancer_te[o_te], levels = type_order)))
+b_ca <- cumsum(n_ca);  b_te <- cumsum(n_te)
+mid_ca <- setNames(b_ca - n_ca / 2, type_order)
+mid_te <- setNames(b_te - n_te / 2, type_order)
+big    <- n_ca >= 60                                    # label types with at least 60 calibration tumors
+big_te <- n_te >= 25                                    # rows: label types with at least 25 of the shown test tumors
+hi     <- unname(quantile(W, 0.999))                    
+
+# Labels: the four TCGA PanCancer Atlas groups (Hoadley et al. 2018 and companion papers) and the
+# TCGA glioma cohort (LGG + GBM; Ceccarelli et al. 2016) get one label each; every other cancer type is labelled by itself. CESC and ESCA belong to two TCGA groups
+# and are put where the clustering places them; BRCA (Pan-gynecologic in TCGA) clusters elsewhere
+# here, so it is labelled by itself.
+pan_group <- c(UCS = "Pan-gynecologic", UCEC = "Pan-gynecologic", OV = "Pan-gynecologic",
+               COAD = "Pan-gastrointestinal", READ = "Pan-gastrointestinal", STAD = "Pan-gastrointestinal",
+               ESCA = "Pan-gastrointestinal",
+               BLCA = "Pan-squamous", LUSC = "Pan-squamous", HNSC = "Pan-squamous", CESC = "Pan-squamous",
+               KIRC = "Pan-kidney", KIRP = "Pan-kidney", KICH = "Pan-kidney",
+               LGG = "Glioma", GBM = "Glioma",               # TCGA diffuse glioma cohort (Ceccarelli et al. 2016)
+               SKCM = "Melanoma", UVM = "Melanoma")          # skin and uveal melanoma: same cell of origin (melanocytes)
+category <- setNames(short[type_order], short[type_order])          # default: the type itself
+plain    <- c(BRCA = "Breast", LUAD = "Lung adenocarcinoma", PAAD = "Pancreas", PRAD = "Prostate",
+              PCPG = "Pheochromocytoma", THCA = "Thyroid", LIHC = "Liver", SARC = "Sarcoma",
+              TGCT = "Testicular germ cell")
+category[names(plain)] <- plain                                      # plain names for single types
+category[names(pan_group)] <- pan_group
+cat_runs <- function(n_by_type, min_n) {             # label positions and boundaries of the runs
+  r  <- rle(unname(category[short[type_order]]))
+  e  <- cumsum(n_by_type)[cumsum(r$lengths)]          # end of each run, in tumors
+  n  <- diff(c(0, e))
+  keep <- r$values %in% pan_group | n >= min_n        # always label a TCGA group; types only if large
+  list(mid = (e - n / 2)[keep], end = e, lab = r$values[keep])
+}
+cr_ca <- cat_runs(n_ca, 60); cr_te <- cat_runs(n_te, 25)
+
+# labels outside the heatmap, spread apart just enough not to overlap, each with a leader line to
+# the middle of its block (the gaps are fractions of the axis, sized for the 8 x 4.5 in figure)
+spread <- function(pos, gap, lo, hi) {
+  o <- order(pos); p <- pos[o]; n <- length(p)
+  p[1] <- max(p[1], lo)                               # push down from the top edge ...
+  for (k in seq_len(n)[-1]) p[k] <- max(p[k], p[k - 1] + gap)
+  p[n] <- min(p[n], hi)                               # ... then up from the bottom edge
+  for (k in rev(seq_len(n - 1))) p[k] <- min(p[k], p[k + 1] - gap)
+  out <- numeric(n); out[o] <- p; out
+}
+N_ca <- length(o_ca); N_te <- length(o_te)
+lab_te <- spread(cr_te$mid, 0.058 * N_te, 0, N_te)
+lab_ca <- spread(cr_ca$mid, 0.026 * N_ca, 0, N_ca)
+
+# row labels carry DRF-PI coverage of the group's test tumors in this split (all of them, not only
+# the rows shown); red when below the target
+I_heat   <- ints[["lasso | DRF-PI+"]]
+cov_grp  <- tapply(y_te >= I_heat[, 1] & y_te <= I_heat[, 2], unname(category[short[as.character(cancer_te)]]), mean)
+lab_te_txt <- sprintf("%s  %.2f", cr_te$lab, cov_grp[cr_te$lab])
+lab_te_col <- ifelse(round(cov_grp[cr_te$lab], 2) < params$level, "#B2182B", "grey20")   # colour follows the number shown
+
+# ---- labels of the paper heatmap: cancer types (granular) and TCGA groups (grouping) together ----
+# Left and below: each cancer type of the by-type figure (at least 20 test tumors), by TCGA code.
+# The left labels carry the DRF-PI coverage of the type's test tumors in this split, red by the rule
+# that fades a point in mlh1_by_type_full.pdf (more than `tol_heat` below the target), so the two
+# figures name the same types and flag the same ones.
+tol_heat  <- 0.02                                   # keep equal to `tol` in by_type_facets()
+lab_types <- type_order[n_te >= 20]
+cov_type  <- tapply(y_te >= I_heat[, 1] & y_te <= I_heat[, 2], as.character(cancer_te), mean)
+typ_txt   <- sprintf("%s  %.2f", short[lab_types], cov_type[lab_types])
+typ_col   <- ifelse(cov_type[lab_types] < params$level - tol_heat, "#B2182B", "grey20")
+typ_y0    <- unname(mid_te[lab_types])              # middle of each type's block of rows
+typ_x0    <- unname(mid_ca[lab_types])              # middle of each type's block of columns
+typ_y     <- spread(typ_y0, 0.037 * N_te, 0, N_te)  # label positions, spread so they do not overlap
+typ_x     <- spread(typ_x0, 0.030 * N_ca, 0, N_ca)
+# Right: one bracket for each run of neighbouring types that belong to the same TCGA group
+# (a group that the clustering splits gets one bracket per run)
+grp_of  <- unname(pan_group[short[type_order]])     # NA: the type is in no TCGA group
+runs    <- rle(ifelse(is.na(grp_of), paste0("_", seq_along(grp_of)), grp_of))
+r_end   <- cumsum(runs$lengths)
+r_start <- r_end - runs$lengths + 1
+is_grp  <- !startsWith(runs$values, "_")
+br <- data.frame(group = runs$values[is_grp],
+                 y0 = c(0, b_te)[r_start[is_grp]] + 0.5,      # first row of the run
+                 y1 = b_te[r_end[is_grp]] + 0.5)              # last row of the run
+br <- br[br$y1 - br$y0 >= 1, ]                                # drop a run with no test tumors
+br$lab_y <- spread((br$y0 + br$y1) / 2, 0.05 * N_te, 0, N_te)
+bx  <- N_ca * 1.012                                 # x of the brackets, just right of the panel
+pad <- 0.004 * N_te                                 # gap between neighbouring brackets
+
+p_heat <- ggplot(df, aes(cal, test, fill = w)) +
+  geom_raster() +
+  # left: cancer types, with DRF-PI coverage
+  annotate("segment", x = 0.5, xend = -0.012 * N_ca, y = typ_y0, yend = typ_y, colour = "grey50", linewidth = 0.25) +
+  annotate("text", x = -0.017 * N_ca, y = typ_y, label = typ_txt, hjust = 1, size = 7 / .pt, colour = typ_col) +
+  # below: the same cancer types
+  annotate("segment", y = N_te + 0.5, yend = N_te * 1.03, x = typ_x0, xend = typ_x, colour = "grey50", linewidth = 0.25) +
+  annotate("text", y = N_te * 1.04, x = typ_x, label = unname(short[lab_types]), angle = 90, hjust = 1,
+           size = 7 / .pt, colour = "grey20") +
+  # right: TCGA groups of related types
+  annotate("segment", x = bx, xend = bx, y = br$y0 + pad, yend = br$y1 - pad, colour = "grey30", linewidth = 0.4) +
+  annotate("segment", x = N_ca + 0.5, xend = bx, y = br$y0 + pad, yend = br$y0 + pad, colour = "grey30", linewidth = 0.4) +
+  annotate("segment", x = N_ca + 0.5, xend = bx, y = br$y1 - pad, yend = br$y1 - pad, colour = "grey30", linewidth = 0.4) +
+  annotate("text", x = N_ca * 1.022, y = br$lab_y, label = br$group, hjust = 0, size = 8 / .pt, colour = "grey20") +
+  scale_x_continuous(expand = c(0, 0), breaks = NULL) +
+  scale_y_reverse(expand = c(0, 0), breaks = NULL) +
+  coord_cartesian(xlim = c(0.5, N_ca + 0.5), ylim = c(0.5, N_te + 0.5), expand = FALSE, clip = "off") +
+  scale_fill_viridis_c(option = "magma", direction = -1, transform = "sqrt",
+                     limits = c(0, hi), oob = scales::squish, name = "Weight",
+                     breaks = c(0, 0.001, 0.002, 0.004),
+                     labels = c("0", "0.001", "0.002", "0.004")) +
+  labs(x = NULL, y = NULL, title = "DRF weights by cancer type",
+       subtitle = "(weights shown on square-root scale)") +
+  theme(panel.grid = element_blank(), axis.ticks = element_blank(),
+      panel.border = element_rect(colour = "grey40", fill = NA, linewidth = 0.3),
+      plot.margin   = margin(5, 125, 5, 85),           # room for the labels outside the panel: groups right, codes left
+      plot.title    = element_text(face = "bold", size = 13, hjust = 0),
+      plot.subtitle = element_text(size = 8.5, colour = "grey35", hjust = 0, margin = margin(b = 6)),
+      legend.position = "bottom", legend.justification = "center", legend.direction = "horizontal",   # the right side holds the group brackets
+      legend.box.spacing = unit(48, "pt"),             # gap between panel and legend: the column codes are drawn in it
+      legend.key.width = unit(1.2, "cm"), legend.key.height = unit(0.25, "cm"),
+      legend.title = element_text(size = 10),
+      legend.text  = element_text(size = 9))
+
+ggsave("../figures/mlh1_heatmap.pdf", p_heat, width = 8, height = 5)             # paper, Figure 8
+if (isTRUE(params$extra_layouts)) ggsave("../figures/mlh1_heatmap.png", p_heat, width = 8, height = 5, dpi = 300)
+p_heat
+```
+
+
+
+```{r tumor-heat-coverage, fig.width = 8, fig.height = 4.5}
+# The weights of the heatmap above, with each test tumor's row coloured by the DRF-PI coverage of
+# its group in this split (red: below the target); depth of colour is still the weight. Uses o_te, W,
+# hi, category, cov_grp, cr_ca, cr_te, lab_ca, lab_te, lab_te_txt, lab_te_col, N_ca and N_te from above.
+grp_te  <- unname(category[short[as.character(cancer_te[o_te])]])
+low_grp <- round(cov_grp[grp_te], 2) < params$level           # same rule as the red labels
+df_cov  <- data.frame(test = rep(seq_len(nrow(W)), ncol(W)), cal = rep(seq_len(ncol(W)), each = nrow(W)),
+                      a = as.vector(sqrt(pmin(W, hi) / hi)),            # depth: square-root weight, clipped as above
+                      outcome = rep(ifelse(low_grp, "Below 90%", "90% or above"), ncol(W)))
+
+p_heat_cov <- ggplot(df_cov, aes(cal, test, fill = outcome, alpha = a)) +
+  geom_raster() +
+  scale_fill_manual(values = c(`90% or above` = "#2B2B2B", `Below 90%` = "#C0392B"), name = "DRF-PI coverage\nof the group",
+                    guide = guide_legend(override.aes = list(alpha = 1))) +
+  scale_alpha_identity() +
+  annotate("segment", x = 0.5, xend = -0.012 * N_ca, y = cr_te$mid, yend = lab_te, colour = "grey50", linewidth = 0.25) +
+  annotate("text", x = -0.017 * N_ca, y = lab_te, label = lab_te_txt, hjust = 1, size = 8 / .pt, colour = lab_te_col) +
+  annotate("segment", y = N_te + 0.5, yend = N_te * 1.035, x = cr_ca$mid, xend = lab_ca, colour = "grey50", linewidth = 0.25) +
+  annotate("text", y = N_te * 1.05, x = lab_ca, label = cr_ca$lab, angle = 90, hjust = 1, size = 8 / .pt, colour = "grey20") +
+  scale_x_continuous(expand = c(0, 0), breaks = NULL) +
+  scale_y_reverse(expand = c(0, 0), breaks = NULL) +
+  coord_cartesian(xlim = c(0.5, N_ca + 0.5), ylim = c(0.5, N_te + 0.5), expand = FALSE, clip = "off") +
+  labs(x = NULL, y = NULL, title = "DRF weights and DRF-PI coverage",
+       subtitle = "Rows: test tumors, red where their group's DRF-PI coverage is below 90% (number after each label);\ncolumns: calibration tumors. Darker: larger weight") +
+  theme(panel.grid = element_blank(), axis.ticks = element_blank(),
+        panel.background = element_rect(fill = "white", colour = NA),
+        panel.border = element_rect(colour = "grey40", fill = NA, linewidth = 0.3),
+        plot.margin   = margin(5, 10, 92, 120),
+        plot.title    = element_text(face = "bold", size = 13, hjust = 0),
+        plot.subtitle = element_text(size = 8.5, colour = "grey35", hjust = 0, margin = margin(b = 6)),
+        legend.title = element_text(size = 10),
+        legend.text  = element_text(size = 9))
+
+if (isTRUE(params$extra_layouts)) ggsave("../figures/mlh1_heatmap_coverage.png", p_heat_cov, width = 8, height = 4.5, dpi = 300, bg = "white")
+p_heat_cov
+```
+
+DRF weights on the same type (single split):
+
+```{r}
+W    <- fits[["lasso"]]$W_te                                   # n_test x n_cal, rows sum to 1
+same <- sapply(seq_len(nrow(W)), function(i) sum(W[i, cancer_ca == cancer_te[i]]))
+base <- as.numeric(table(cancer_ca)[as.character(cancer_te)]) / length(cancer_ca)   # chance level
+
+round(c(mean_same_type = mean(same), mean_chance = mean(base)), 2)
+round(sort(tapply(same, cancer_te, mean)), 2)                  # by type
+```
+
+
+
+```{r session}
+sessionInfo()
+```
