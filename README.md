@@ -46,10 +46,10 @@ what is already there.
 
 | File | What it is |
 |---|---|
-| `R/config.R` | settings and packages shared by 03 and 04 (alpha, forest settings, TabPFN) |
+| `R/config.R` | settings and packages shared by simulations and OpenML examples (alpha, forest settings, TabPFN) |
 | `R/methods.R` | every interval method (Split, Local, CQR, TabPFN, DRF-PI and variants) |
 | `R/sims.R` | simulation designs |
-| `R/palette.R` | method colors and labels used in every figure |
+| `R/palette.R` | method colors and labels used |
 | `R/load_drfpi.R` | loads the `drfpi` package from `drfpi/` |
 | `drfpi/` | the DRF-PI package used herein (`drf_pi()`), included for completeness. The real package may diverge from this over time. |
 
