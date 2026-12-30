@@ -18,7 +18,7 @@ python3.12 -m venv .venv
 mkdir -p external
 ```
 
-TabPFN is set to run on Apple silicon (`"mps"`). On other machines, change this to `"cuda"` or `"cpu"`
+TabPFN is set to run on Apple silicon (`"mps"`). You may wish to change this to `"cuda"` or `"cpu"`
 in `R/config.R` and in the `tabpfn_device` parameter of the TCGA notebooks.
 
 ## Run order
