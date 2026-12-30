@@ -1,26 +1,5 @@
 # Code for "Individualized predictive uncertainty via distributional random forests"
 
-## What makes what
-
-| In the paper | File | Made by |
-|---|---|---|
-| Figure 1 (motivating example) | `figures/motivating_example_grid.pdf` | `intro_example/01_running_example.R` |
-| Figure 2 (Step 2 widening) | `figures/widening.pdf` | `intro_example/01_running_example.R` |
-| Figure 4 (cluster summaries) | `figures/clusters_example.pdf` | `intro_example/01_running_example.R` |
-| Numbers in Sections 1–2 | `numbers/section2.txt` | `intro_example/01_running_example.R` |
-| Figure 3 (why not conformalize) | `figures/conf_examples.pdf` | `intro_example/02_why_not_conformalize.R` (needs the results of 03 and 04) |
-| Figure 5 (simulations) | `figures/sim_binned_bases.pdf` | `simulations/03_simulations.R` |
-| Figure 6 (OpenML, six datasets) | `figures/openml_main.pdf` | `openml/04_openml.R` (figures via `openml/make_openml_outputs.R`) |
-| Appendix figures (OpenML, the rest) | `figures/openml_appendix.pdf` (pages 1–3) | `openml/04_openml.R` |
-| Figure 7 (TCGA, by cancer type) | `figures/mlh1_by_type.pdf` | `tcga/05_tcga.Rmd` |
-| Figure 8 (TCGA, DRF weights) | `figures/mlh1_heatmap.pdf` | `tcga/05_tcga.Rmd` |
-| Table 1 (TCGA codes) | `tables/tcga_codes.tex` | `tcga/05_tcga.Rmd` |
-| Numbers in Section 5 | `numbers/tcga_single.txt` | `tcga/05_tcga.Rmd` |
-| Figure 9 (TCGA, XGBoost base) | `figures/mlh1_by_type_xgb.pdf` | `tcga/05_tcga_xgb.Rmd` |
-| Numbers in the XGBoost appendix | `numbers/tcga_xgb.txt` | `tcga/05_tcga_xgb.Rmd` |
-| Appendix: DRF on residuals vs. on y | `tables/resid_vs_y.tex` (+ `.csv`) | `appendix/A1_resid_vs_y.R` |
-| Appendix: comparison with DCP | `figures/conf_examples_appendix.pdf` | `intro_example/02_appendix_why_not_conformalize.R` |
-
 ## Setup
 
 R packages:
