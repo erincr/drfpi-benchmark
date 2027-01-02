@@ -1019,7 +1019,7 @@ no_leg <- theme(legend.position = "none")
 pa <- pcov + labs(title = NULL, x = NULL) + no_leg +
   theme(axis.text.x = element_blank(), plot.margin = margin(4, 10, 2, 8))
 pb <- pwid + labs(title = NULL, x = NULL) + no_leg +
-  theme(plot.margin = margin(2, 10, 0, 8))
+  theme(axis.text.x = element_blank(), plot.margin = margin(2, 10, 2, 8))
 # under (b): % of RLCP intervals that are infinite in each bin (as in the simulation and OpenML figures)
 pb_inf <- ggplot(dt_bin[method == "RLCP"], aes(x1, pinf)) +
   shade[1:2] +                      # the grey minority region, without the group labels
@@ -1036,7 +1036,8 @@ tags <- plot_annotation(tag_levels = "a", tag_prefix = "(", tag_suffix = ")",
 
 
 fig_grid <- ((pa / pb / pb_inf + plot_layout(heights = c(2, 1, 0.22))) | p_heat_b) +
-  plot_layout(widths = c(1, 1.4)) +
+  # plot_layout(widths = c(1, 1.4)) +
+  plot_layout(widths = c(1.2, 1)) +
   plot_annotation(tag_levels = list(c("(a)", "(b)", "", "(c)")),
                   theme = theme(plot.background = element_rect(fill = "white", colour = NA)))
 ggsave("figures/motivating_example_grid.pdf", fig_grid, width = 6.5, height = 3.0, bg = "white")

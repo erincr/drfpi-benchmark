@@ -96,7 +96,7 @@ width_pt     <- 1                   # filled dots in the width panels are this f
 # (1, as in the simulation figure; open circles always keep their full size)
 axis_break <- 0.85
 inf_strip  <- TRUE                  # under each block: % of RLCP intervals that are infinite, per group
-inf_h      <- 0.2                   # its height, relative to a coverage row of 1
+inf_h      <- 0.35                   # its height, relative to a coverage row of 1
 squeeze    <- 0.10#0.20
 dir.create(fig_dir, showWarnings = FALSE)
 dir.create(tab_dir, showWarnings = FALSE)
@@ -208,7 +208,7 @@ if (!is.null(body_font)) {
 }
 ink   <- "#2B2B2B"
 fig_w <- 8
-base_pt <- 10.5
+base_pt <- 11.5
 baseline_alpha <- 0.7                # opacity of the non-DRF methods
 focus_lw <- lw_focus; other_lw <- lw_other   # line width of the focus method and of the others (R/palette.R)
 
@@ -358,7 +358,7 @@ binned_grid <- function(file, y, ylab, free_y, subtitle = NULL, hline = NULL, br
                                                           alpha = 1, stroke = 0.6)))) +
     facet_wrap(~ dataset, ncol = n_col, scales = if (free_y) "free" else "free_x",
                labeller = as_labeller(facet_lab)) +
-    scale_x_continuous(breaks = function(l) seq(1, floor(l[2]), by = max(1, floor(l[2] / 5)))) +
+    scale_x_continuous(breaks = function(l) seq(1, floor(l[2]), by = max(1, floor(l[2] / 5)))) +``
     colour_scale + alpha_scale +
     guides(colour = guide_legend(order = 1, nrow = 1, override.aes = list(alpha = key_alpha, linewidth = key_lw))) +
     y_scale +
@@ -367,7 +367,7 @@ binned_grid <- function(file, y, ylab, free_y, subtitle = NULL, hline = NULL, br
     theme(strip.text.x = strip_style,
           plot.title = element_text(face = "bold", size = base_pt + 2, margin = margin(b = 8)),
           plot.title.position = "plot",
-          legend.box = "vertical", legend.spacing.y = unit(0, "pt"))
+          legend.box = "vertical", legend.spacing.y = unit(0, "pt")) 
   ggsave(file.path(fig_dir, file), fig, width = fig_w, height = grid_h, bg = "white")
 }
 if (extra_layouts) binned_grid(paste0("openml_binned_coverage", out_tag, ".pdf"), "cov", "Observed coverage", free_y = FALSE, hline = target,
@@ -449,8 +449,9 @@ build_fig <- function(ds, n_blocks = ceiling(length(ds) / 3)) {
                                                             alpha = 1, stroke = 0.6))) +
       (if (kind == "cov" && !is.null(cov_brk))
         scale_y_continuous(trans = broken_trans(cov_brk, squeeze),
-                           breaks = cov_breaks(cov_floor, cov_brk),
+                           breaks = c(cov_floor, target, 1),   # was cov_breaks(cov_floor, cov_brk)
                            limits = c(cov_floor, NA))) +
+      (if (kind == "wid") scale_y_continuous(breaks = scales::breaks_extended(3))) +
       facet_wrap(~ dataset, nrow = 1, scales = "free", labeller = as_labeller(facet_lab)) +
       scale_x_continuous(breaks = function(l) seq(1, floor(l[2]), by = max(1, floor(l[2] / 5)))) +
       colour_scale + alpha_scale +
@@ -464,7 +465,8 @@ build_fig <- function(ds, n_blocks = ceiling(length(ds) / 3)) {
             plot.title.position = "plot",
             panel.background = if (kind == "wid" && !is.null(width_bg)) element_rect(fill = width_bg, colour = NA) else element_blank(),
             plot.margin = if (kind == "cov") margin(8, 10, 3, 8) else margin(3, 10, 8, 8),
-            legend.box = "vertical", legend.spacing.y = unit(0, "pt"))
+            legend.box = "vertical", legend.spacing.y = unit(0, "pt"), strip.clip = "off") +
+      (if (kind == "cov" || has_inf) theme(axis.text.x = element_blank()))
   }
   # under each block: % of RLCP intervals that are infinite in each group (pooled over splits)
   has_inf <- inf_strip && "RLCP" %in% dm$method
@@ -480,7 +482,8 @@ build_fig <- function(ds, n_blocks = ceiling(length(ds) / 3)) {
       scale_x_continuous(breaks = function(l) seq(1, floor(l[2]), by = max(1, floor(l[2] / 5)))) +
       labs(x = if (last) "Lasso prediction (decile)" else NULL, y = "RLCP\ninfinite") +
       theme_paper +
-      theme(strip.text.x = element_blank(), plot.margin = margin(2, 10, 8, 8))
+      theme(strip.text.x = element_blank(), plot.margin = margin(2, 10, 8, 8),
+            axis.text.y = element_text(size = base_pt - 4))
   }
   # blocks <- split(ds, ceiling(seq_along(ds) / 3))
   # nb <- length(blocks)
@@ -534,7 +537,7 @@ build_fig <- function(ds, n_blocks = ceiling(length(ds) / 3)) {
 fig <- build_fig(main_datasets)
 # ggsave(file.path(fig_dir, paste0("openml_main", out_tag, ".pdf")), fig$plot, width = fig_w, height = fig$height, bg = "white")
 ggsave(file.path(fig_dir, paste0("openml_main", out_tag, ".pdf")), fig$plot, width = fig_w,
-       height = 6.0 + (if (fig$has_inf) 0.4 * fig$nb else 0), bg = "white")   # paper, Figure 6
+       height = 4.7 + (if (fig$has_inf) 0.4 * fig$nb else 0), bg = "white")
 
 # appendix: the remaining datasets in alphabetical order, same format, one PDF with several pages
 rest <- ord[!ord %in% main_datasets]

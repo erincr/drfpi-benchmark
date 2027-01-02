@@ -415,7 +415,7 @@ ink   <- "#2B2B2B"
 fig_w <- 8                       # figure width in inches (the motivating figure is 8 wide)
 base_pt <- 11.5                  # text size in points; every label scales with it (the motivating figure uses 9)
 fig_h_binned <- 4.6              # height in inches of a coverage / width figure for one base model
-fig_h_bases  <- 6.6              # height in inches of the figure with two base models (four rows)
+fig_h_bases  <- 5.0#6.6              # height in inches of the figure with two base models (four rows)
 width_from_zero <- FALSE         # TRUE starts the width axis at 0, as in the motivating figure
 width_bg <- "#F7F4EC"            # background tint of the width rows, to tell them from the coverage rows;
 # NA for none. Not grey: grey already marks the minority region.
@@ -588,6 +588,7 @@ bases_figure <- function(file, methods = openml_methods, n_fig = main_n, base_fi
             else element_blank(),
             axis.title.y = element_text(size = base_pt, colour = ink, margin = margin(r = 6)),
             plot.margin  = margin(2, 6, 4, 4))
+    if (meas == "cov") g <- g + theme(axis.text.x = element_blank())
     g
   }
   

@@ -34,8 +34,8 @@ meth <- c(drf  = "DRF-PI",
           full = "DRF-PI-CF-2n",
           plus = "DRF-PI+")
 meth_lab <- c("Initial interval",
-              "Conformalized, DRF on half of calibration set",
-              "Conformalized on n extra points (two-group only)",
+              "Conformalized (half split)",
+              "Conformalized (n extra)",
               "DRF-PI")
 names(meth_lab) <- meth
 # conformalized variants in reds; avoid teal (split conformal) and orange/gold (Local, CQR)
@@ -100,7 +100,7 @@ load_openml <- function(ds) {                   # ds: exact dataset name
 }
 openml_spec <- function(ds)
   list(data = local({ d <- ds; function() load_openml(d) }), minority = FALSE,
-       xlab = "Lasso prediction (decile)", xbreaks = c(1, 3, 5, 7, 9))
+       xlab = "Lasso decile", xbreaks = c(1, 3, 5, 7, 9))
 pretty_name <- function(x) { x <- gsub("[_]+", " ", x); paste0(toupper(substring(x, 1, 1)), substring(x, 2)) }
 
 # ---- summarise over runs / splits ----
@@ -122,7 +122,7 @@ body_font <- "Source Sans 3"; fam_body <- "sans"
 ok <- tryCatch({ sysfonts::font_add_google(body_font, "body"); showtext::showtext_auto(); TRUE },
                error = function(e) FALSE)
 if (ok) fam_body <- "body"
-ink <- "#2B2B2B"; base_pt <- 10.5; width_bg <- "#F7F4EC"
+ink <- "#2B2B2B"; base_pt <- 12.5; width_bg <- "#F7F4EC"
 fig_w <- 8      # inches, as in the other figures, so the text is the same size once scaled to the page
 broken_trans <- function(at, by) scales::trans_new(
   "broken",
@@ -134,7 +134,7 @@ theme_paper <- theme_minimal(base_size = base_pt, base_family = fam_body) +
         plot.background = element_rect(fill = "white", colour = NA),
         plot.title = element_text(size = base_pt + 1, face = "bold", hjust = 0, colour = ink, margin = margin(t = 2, b = 6)),
         plot.title.position = "plot", legend.position = "bottom", legend.title = element_blank(),
-        legend.key.width = unit(24, "pt"), plot.margin = margin(8, 10, 8, 8))
+        legend.key.width = unit(18, "pt"), plot.margin = margin(8, 10, 8, 8))
 
 # ---- one figure: `specs` is a named list (name = panel title) of list(data, minority, xlab, xbreaks) ----
 # per_block columns per block; each block is a coverage row over a width row.
@@ -159,6 +159,7 @@ make_figure <- function(specs, file, per_block, height) {
       g <- g + annotate("rect", xmin = 1, xmax = Inf, ymin = -Inf, ymax = Inf, fill = "grey93") +
       geom_vline(xintercept = 1, colour = "#666666", linetype = "dashed")
     if (m == "cov") g <- g + geom_hline(yintercept = target, linetype = 2, colour = "grey40")
+    
     g <- g +
       geom_ribbon(aes(ymin = value - 1.96 * se, ymax = value + 1.96 * se, fill = method),
                   alpha = 0.12, colour = NA, show.legend = FALSE) +
@@ -171,18 +172,21 @@ make_figure <- function(specs, file, per_block, height) {
                          limits = c("below", "other"), drop = FALSE,
                          labels = c(below = "coverage below 90% (by more than 1.96 standard errors over runs)",
                                     other = "otherwise"),
-                         guide = guide_legend(order = 2, override.aes = list(size = 1.8, colour = "grey25",
-                                                                             fill = "white", stroke = 0.6))) +
+                         # guide = guide_legend(order = 2, override.aes = list(size = 1.8, colour = "grey25",
+                         #                                                     fill = "white", stroke = 0.6))
+                         guide = "none"
+                         ) +
       scale_colour_manual(values = pal, labels = meth_lab, limits = meth, drop = FALSE,
                           breaks = meth[c("drf", "plus", "half", "full")]) +
       scale_fill_manual(values = pal) +
-      guides(colour = guide_legend(order = 1, nrow = 2, byrow = TRUE,
-                                   override.aes = list(linewidth = c(0.55, 0.55, 0.55, 1.1)))) +
+      guides(colour = guide_legend(order = 1, nrow = 1, byrow = TRUE,
+                                   override.aes = list(linewidth = c(0.55, 1.1, 0.55, 0.55)))) +
       scale_x_continuous(breaks = xbreaks) +
       labs(title = title, x = xlab, y = ylab) + theme_paper +
       theme(plot.margin = if (m == "cov") margin(8, 10, 3, 8) else margin(3, 10, 8, 8),   # as in make_sim_bases_figure.R
             legend.box = "vertical", legend.spacing.y = unit(0, "pt"))
     if (m == "cov") {
+      g <- g + theme(axis.text.x = element_blank())
       g <- g + (if (!is.null(brk))
         scale_y_continuous(trans = broken_trans(brk, squeeze), limits = cov_ylim,
                            breaks = seq(brk, 1, by = 0.05))
@@ -210,7 +214,8 @@ make_figure <- function(specs, file, per_block, height) {
     hts <- c(hts, 1, 0.85)
   }
   fig <- wrap_plots(parts, ncol = per_block, heights = hts, guides = "collect") &
-    theme(legend.position = "bottom", legend.box = "vertical", legend.spacing.y = unit(0, "pt"))
+    theme(legend.position = "bottom", legend.margin = margin(0, 0, 0, 0),
+        legend.box.spacing = unit(4, "pt"))
   dir.create("figures", showWarnings = FALSE)
   ggsave(file.path("figures", file), fig, width = fig_w, height = height, bg = "white")
   cat("Wrote", file.path("figures", file), "\n")
@@ -224,7 +229,7 @@ if (show_sim)
   specs[["Two-group example"]] <- list(data = load_sim, minority = TRUE,
                                        xlab = expression("Bin of " * X[1] * " (midpoint)"), xbreaks = waiver())
 for (nm in names(main_ds)) specs[[nm]] <- openml_spec(main_ds[[nm]])
-make_figure(specs, "conf_examples.pdf", per_block = length(specs), height = 4.6)
+make_figure(specs, "conf_examples.pdf", per_block = length(specs), height = 3.6)
 
 # ---- appendix: every other dataset, six per figure ----
 if (make_appendix) {
